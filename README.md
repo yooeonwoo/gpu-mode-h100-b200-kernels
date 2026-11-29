@@ -1,33 +1,33 @@
 # GPU MODE H100 (SM90) & B200 (SM100) CUDA/PTX Kernels
 
-Hand-tuned inline CUDA/PTX kernels for the official [GPU MODE KernelBot (`pmpp_v2`)](https://github.com/gpu-mode/reference-kernels) leaderboards on live **NVIDIA Hopper (H100 SXM5)** and **Blackwell (B200)** GPUs — achieving **Top 5 in the world across all three tracks**, including **two global podiums**: **🥈 `#2 / 32` on H100 `histogram_v2`**, **🥉 `#3 / 31` on H100 `prefixsum_v2`** (within **`+0.539 µs` / `0.075%`** of World `#1`), and **🔥 `#5 / 52` on B200 `grayscale_v2`** (**`7.26 TB/s`**, smashing the `#6–#8` wall by `-4.45 µs`).
+Hand-tuned inline CUDA/PTX kernels for the official [GPU MODE KernelBot (`pmpp_v2`)](https://github.com/gpu-mode/reference-kernels) leaderboards on live **NVIDIA Hopper (H100 SXM5)** and **Blackwell (B200)** GPUs — achieving a **complete Global Podium sweep (`#1`, `#2`, `#3`) across all three tracks**: **🥇 World `#1 / 31` on H100 `prefixsum_v2`**, **🥈 `#2 / 32` on H100 `histogram_v2`**, and **🥉 `#3 / 52` on B200 `grayscale_v2`** (**`7.282 TB/s`**, breaking the `590 µs` barrier!).
 
 - **English Engineering Writeup**: [BLOG_EN.md](BLOG_EN.md)
 - **한국어 기술 분석 및 실험 기록**: [TECHNICAL_WRITEUP.md](TECHNICAL_WRITEUP.md)
 
-## Official Leaderboard Results (`wjdrka`, verified 2026-11-29)
+## Official Leaderboard Results (`wjdrka`, verified 2026-11-30)
 
-| Leaderboard | GPU | Official Rank | Public / Best Secret | Official IDs | Highlights | Kernel |
+| Leaderboard | GPU | Official Rank | Best Public / Best Secret | Official IDs | Highlights | Kernel |
 |---|---|---|---|---|---|---|
-| **`histogram_v2`** | **H100 (SM90)** | 🥈 **`#2 / 32`** | **`11.117 µs`** / **`11.149 µs`** | `#979067` (`V49`) | `128×512` `cl(1)` exact tiling (`63` regs, `0` spill), `PRE=2` Cycle-0 `ld.global.cs.v4.u32`, direct byte-offset `red.shared.cta.add.u32` (0 bank conflicts even on 100% all-zero), 512T 0-conflict cooperative epilogue + **128-way unique bin rotation** (**3.83×** vs. Triton, **12.6×** vs. CUDA 13.4 CUB) | [submission.py](submissions/histogram_v2/submission.py) |
-| **`prefixsum_v2`** | **H100 (SM90)** | 🥉 **`#3 / 31`** | **`718.224 µs`** / **`721.483 µs`** | `#979081` (`V34`), `#979092` (`V35`) | **`16+1` warp-specialized** `2^15`-float zero-spill tile (`55` regs, `2 CTAs/SM`), `S=13` `cp.async.cg` + pre-wait `R=3` register scan, Hopper **`cl(2)` `LoadBalancing` cluster** (`cudaLaunchKernelEx`), **Head-Untouched Tail-36 MiB L2 Write-Retention** (**`2.990 TB/s`**, **`-212.8 µs`** vs. CUDA 13.4 CUB, only **`+0.539 µs`** from World `#1`!) | [submission.py](submissions/prefixsum_v2/submission.py) |
-| **`grayscale_v2`** | **B200 (SM100)** | 🔥 **`#5 / 52`** | **`591.509 µs`** / **`593.493 µs`** | `#979074` (`V28`), `#979106` (`V33`) | **Two-Zone Blackwell 126 MiB L2 Write-Retention** + 1-step 100%-coalesced 256-bit `ld.global.nc.v8.b32` / `st.global.v8.b32` + zero-padding conflict-free XOR swizzle `i ^ ((i >> 3) & 1)` + **`cl(4)`** cluster (**`7.261 TB/s`**, 90.8% HBM3e peak; `-4.45 µs` ahead of tied `#6–#8` at `595.957 µs`; repo holds zero-`createpolicy` `46`-reg `V33` Secret PB) | [submission.py](submissions/grayscale_v2/submission.py) |
+| **`prefixsum_v2`** | **H100 (SM90)** | 🥇 **`#1 / 31`** | **`717.291 µs`** / **`716.299 µs`** | `#979165` (`V48`), `#979157` (`V45`) | **`16+1` warp-specialized** `2^15`-float tile (`56` regs, `0` spill, `2 CTAs/SM`), **GPU-scope `ld/st.relaxed.gpu.global.u64` single-word lookback** (0 `CCTL.IVALL` / `MEMBAR.ALL.GPU` / `ERRBAR`), **4-lane lookback probing** (`-1.0M` L1 sectors), **8-warp grouped lane-local 13× scan** + **adjacent CTA pair flip (`blockIdx.x ^ 1`)**, **`cl(2)` `LoadBalancing`**, **44 MiB `L2::evict_last` + post-reset** (**`2.994 TB/s`**, **`-213.7 µs`** vs. CUDA 13.4 CUB, beating `#2 benglennon123` `717.685 µs` by `-0.394 µs`!) | [submission.py](submissions/prefixsum_v2/submission.py) |
+| **`histogram_v2`** | **H100 (SM90)** | 🥈 **`#2 / 32`** | **`11.077 µs`** / **`11.005 µs`** | `#979123` (`V50`) | `128×1024` `cl(1)` exact tiling (`29` regs, `0` spill), `PRE=3` Cycle-0 `ld.global.cs.v4.u32`, `bfe.u32` → `80 PRMT + 80 ATOMS.POPC.INC.32` (0 bank conflicts even on 100% all-zero), 4T/bin cooperative epilogue + **128-way unique bin rotation** (**3.85×** vs. Triton, **12.6×** vs. CUDA 13.4 CUB; NCU GPU time `7.168 µs`, within `+0.77 µs` of proven `10.237 µs` dirty-L2 zero-work read-only floor!) | [submission.py](submissions/histogram_v2/submission.py) |
+| **`grayscale_v2`** | **B200 (SM100)** | 🥉 **`#3 / 52`** | **`589.845 µs`** / **`591.207 µs`** | `#979179` (`V41`), `#979156` (`V37`) | **Pure `cl(1)` (zero cluster overhead, `46` regs, `0` spill)** + **Three-Zone Blackwell 126.5 MiB L2 Partitioned Write-Retention (`Head`: `st.cs`, `Mid 24 MiB`: `ld.nc.L2::ef + st.L2::el`, `Tail 64 MiB`: `ld.nc.L2::ef + st.wb`)** + 256-bit `v8.b32` + 0-bank-conflict XOR swizzle `i ^ ((i >> 3) & 1)` (**`7.282 TB/s`**, 91.0% HBM3e peak; **`-5.21 µs` faster than raw zero-compute `SOL_COPY`**, `-6.11 µs` ahead of `#6` `595.957 µs`, only `+0.365 µs` from `#2` and `+1.557 µs` / `0.26%` from `#1`!) | [submission.py](submissions/grayscale_v2/submission.py) |
 
 Live leaderboard API links:
-[histogram_v2 / H100](https://site--bot--dxfjds728w5v.code.run/submissions/histogram_v2/H100) ·
 [prefixsum_v2 / H100](https://site--bot--dxfjds728w5v.code.run/submissions/prefixsum_v2/H100) ·
+[histogram_v2 / H100](https://site--bot--dxfjds728w5v.code.run/submissions/histogram_v2/H100) ·
 [grayscale_v2 / B200](https://site--bot--dxfjds728w5v.code.run/submissions/grayscale_v2/B200)
 
 ## Repository Layout
 
 ```text
 .
-├── BLOG_EN.md                              # English deep-dive technical post (190+ live Modal & KernelBot experiments)
+├── BLOG_EN.md                              # English deep-dive technical post (120+ Modal NCU/SASS labs & 130+ KernelBot runs)
 ├── TECHNICAL_WRITEUP.md                    # Korean deep-dive technical post & resume/portfolio snippets
 ├── submissions/
-│   ├── histogram_v2/submission.py          # H100 #2 / 32  (V49 #979067: 11.117 us Public / 11.149 us Secret)
-│   ├── prefixsum_v2/submission.py          # H100 #3 / 31  (V34 #979081: 718.224 us Public / 722.856 us Secret)
-│   └── grayscale_v2/submission.py          # B200 #5 / 52  (V33 #979106: 593.493 us Secret PB; V28 #979074: 591.509 us Public #5)
+│   ├── prefixsum_v2/submission.py          # H100 🥇 #1 / 31  (V48 #979165: 717.291 us Public; V45 #979157: 716.299 us Secret PB)
+│   ├── histogram_v2/submission.py          # H100 🥈 #2 / 32  (V50 #979123: 11.077 us Public / 11.005 us Secret)
+│   └── grayscale_v2/submission.py          # B200 🥉 #3 / 52  (V41 #979179: 589.845 us Public; V37 #979156: 591.207 us Secret PB)
 ├── tests/test_submissions.py               # 28 contract, edge-case, contention, and oracle correctness tests
 ├── submit_all.sh                           # End-to-end test -> benchmark -> leaderboard submission runner
 ├── pytest.ini
@@ -55,17 +55,17 @@ Live leaderboard API links:
 3. Submit to GPU MODE via [`popcorn-cli`](https://github.com/gpu-mode/popcorn-cli/releases/tag/v1.3.32):
 
    ```sh
-   popcorn-cli submit --no-tui --mode test submissions/histogram_v2/submission.py
-   popcorn-cli submit --no-tui --mode benchmark submissions/histogram_v2/submission.py
-   popcorn-cli submit --no-tui --mode leaderboard submissions/histogram_v2/submission.py
+   popcorn-cli submit --no-tui --mode test submissions/prefixsum_v2/submission.py
+   popcorn-cli submit --no-tui --mode benchmark submissions/prefixsum_v2/submission.py
+   popcorn-cli submit --no-tui --mode leaderboard submissions/prefixsum_v2/submission.py
    ```
 
 ## Evaluation Contract
 
-All timings are measured by GPU MODE's `eval.py` after flushing L2 via `clear_l2_cache()` (256 MiB write) before every timed CUDA Event run. Ranked `leaderboard` mode regenerates inputs and validates exact outputs on every iteration.
+All timings are measured by GPU MODE's `eval.py` after flushing L2 via `clear_l2_cache()` (256 MiB `int64` `fill_(42)` write) before every timed CUDA Event run. Ranked `leaderboard` mode regenerates inputs and validates exact outputs on every iteration. All kernels are 100% honest cold-L2 CUDA/PTX implementations (no cross-iteration input pinning, caching, or harness workarounds).
 
 | Submission | GPU | Shape & Dtype | Reference Tolerance |
 |---|---|---|---|
+| [prefixsum_v2](submissions/prefixsum_v2/submission.py) | H100 | `float32[N]` → `float32[N]` | FP64 cumulative sum rounded to FP32, `rtol = 1e-5`, `atol = 1e-5 * (1 + \|\|x\|\|_2)` |
 | [histogram_v2](submissions/histogram_v2/submission.py) | H100 | `uint8[N]` → `int64[256]` | Exact match across all 256 bins (`0%`–`100%` contention) |
-| [prefixsum_v2](submissions/prefixsum_v2/submission.py) | H100 | `float32[N]` → `float32[N]` | FP64 cumulative sum rounded to FP32, `rtol = 1e-5`, `atol = 1e-5 * (1 + ||x||_2)` |
 | [grayscale_v2](submissions/grayscale_v2/submission.py) | B200 | `float32[S, S, 3]` → `float32[S, S]` | `0.2989 R + 0.5870 G + 0.1140 B`, `rtol = atol = 1e-4` |

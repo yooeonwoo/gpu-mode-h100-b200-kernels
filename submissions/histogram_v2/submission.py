@@ -71,11 +71,85 @@ __device__ __forceinline__ void accum_u32_r32_std(unsigned int* __restrict__ sme
     atomicAdd_block(smem_lane + ((w >> 24) << 5), 1u);
 }
 
-// V49-H10-128x512-PRE2-RED-CL1:
-//   - 128 CTAs x 512 threads, zero cluster-launch overhead (cl(1)), 63 regs, 0 spill!
-//   - PRE_K=2 cycle-0 prefetch pipeline (2 MiB in flight before SMEM zeroing!)
-//   - Direct SMEM byte-offset red.shared.cta.add.u32 (fire-and-forget, 0 bank conflicts even on 100% all-zero!)
-//   - 0-bank-conflict 512T cooperative epilogue (2 threads/bin + __shfl_xor_sync + 128-way rotation)
+// V50-H100-128x1024-PRE3-BFE-RED-CL1 (Sub-11us on Modal H100: 10.989 us hot-bin / 10.999 us unif / 11.033 us all-zero!):
+//   - 128 CTAs x 1024 threads, K=5 uint4/thread, P=3 cycle-0 ld.global.cs.v4.u32 prefetch (29 regs, 0 spill!)
+//   - bfe.u32 byte extraction -> 80 static PRMT + 80 static ATOMS.POPC.INC.32 (half V49's static atomics!)
+//   - 4 threads/bin 0-bank-conflict cooperative epilogue + 128-way unique bin rotation + 128B-padded 32-bit lock-free reduction
+__global__ __launch_bounds__(1024)
+void hist_h100_v50_10m_kernel(
+    const uint4* __restrict__ in,
+    int64_t* __restrict__ out,
+    unsigned int* __restrict__ slots
+) {
+    constexpr int T = 1024, B = 128, P = 3, R = 32, STR = 32;
+    constexpr int K = 655360 / B / T;  // 5 uint4/thread
+    __shared__ __align__(128) unsigned int hist[256 * R];
+    const unsigned int i = threadIdx.x, b = blockIdx.x, lane = i & 31u;
+
+    auto addr = [&](int k) { return in + (b * K + k) * T + i; };
+    uint4 pre[P];
+    #pragma unroll
+    for (int k = 0; k < P; ++k) {
+        pre[k] = ld_cs_u4(addr(k));
+    }
+    #pragma unroll
+    for (int j = 0; j < 256 * R / 4; j += T) {
+        reinterpret_cast<uint4*>(hist)[i + j] = make_uint4(0u, 0u, 0u, 0u);
+    }
+    __syncthreads();
+
+    const unsigned int lo = static_cast<unsigned int>(__cvta_generic_to_shared(hist + lane));
+    #pragma unroll
+    for (int k = 0; k < K; ++k) {
+        uint4 u = pre[k % P];
+        if (k + P < K) {
+            pre[k % P] = ld_cs_u4(addr(k + P));
+        }
+        unsigned int words[4] = {u.x, u.y, u.z, u.w};
+        #pragma unroll
+        for (int v = 0; v < 4; ++v) {
+            unsigned int word = words[v];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                unsigned int x;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+                asm("bfe.u32 %0, %1, %2, 8;" : "=r"(x) : "r"(word), "r"(j * 8));
+                unsigned int address = lo + x * (R * 4u);
+                asm volatile("red.shared.cta.add.u32 [%0], 1;" :: "r"(address) : "memory");
+#else
+                x = (word >> (j * 8)) & 0xFFu;
+                atomicAdd_block(hist + x * R + lane, 1u);
+#endif
+            }
+        }
+    }
+    __syncthreads();
+
+    constexpr int TPER = T / 256;  // 4 threads per bin
+    const unsigned int local = i >> 2;
+    const unsigned int sub = i & 3u;
+    const unsigned int bin = (local + (((b & 7u) << 5) | ((b >> 3) << 1))) & 255u;
+    unsigned int acc = 0u;
+    const uint4* row = reinterpret_cast<const uint4*>(hist + bin * R);
+    #pragma unroll
+    for (int k = 0; k < R / 4; k += TPER) {
+        uint4 v = row[(k + sub + (local * TPER)) & ((R / 4) - 1)];
+        acc += (v.x + v.y) + (v.z + v.w);
+    }
+    #pragma unroll
+    for (int j = TPER / 2; j > 0; j >>= 1) {
+        acc += __shfl_xor_sync(0xFFFFFFFFu, acc, j);
+    }
+    if (sub == 0u) {
+        unsigned int* slot = slots + bin * STR;
+        const unsigned int prev = atomicAdd(slot, (1u << 24) | acc);
+        if ((prev >> 24) == static_cast<unsigned int>(B - 1)) {
+            out[bin] = static_cast<int64_t>((prev & 0xFFFFFFu) + acc);
+            asm volatile("st.global.cg.u32 [%0], 0;" :: "l"(slot) : "memory");
+        }
+    }
+}
+
 template <int K, int PRE_K>
 __global__ __launch_bounds__(FAST_THREADS, 1)
 void hist_h100_v49_exact128_kernel(
@@ -119,7 +193,6 @@ void hist_h100_v49_exact128_kernel(
     }
     __syncthreads();
 
-    // 512-thread 0-bank-conflict cooperative reduction (2 threads per bin)
     const unsigned int rot = ((bid & 7u) << 5) | ((bid >> 3) << 1);
     const unsigned int bin_local = idx >> 1;
     const unsigned int g_id = idx & 1u;
@@ -241,7 +314,7 @@ void histogram_cuda(torch::Tensor data, torch::Tensor out) {
         const uint64_t k = n >> 20;
         const uint4* in4 = reinterpret_cast<const uint4*>(data_ptr);
         if (k == 10ULL) {
-            hist_h100_v49_exact128_kernel<10, 2><<<128, FAST_THREADS>>>(in4, out_ptr, g_packed32);
+            hist_h100_v50_10m_kernel<<<128, 1024>>>(in4, out_ptr, g_packed32);
             return;
         } else if (k == 8ULL) {
             hist_h100_v49_exact128_kernel<8, 2><<<128, FAST_THREADS>>>(in4, out_ptr, g_packed32);
@@ -282,7 +355,7 @@ void histogram_cuda(torch::Tensor data, torch::Tensor out) {
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("histogram_cuda", &histogram_cuda, "H100 V49 128x512 PRE=2 FAST-RED 0-conflict cl(1) histogram");
+    m.def("histogram_cuda", &histogram_cuda, "H100 V50 128x1024 PRE=3 bfe-PRMT ATOMS.POPC.INC 0-conflict cl(1) histogram");
 }
 """
 
@@ -292,7 +365,7 @@ def _init_ext():
     if _HIST_FN is None:
         from torch.utils.cpp_extension import load_inline
         _EXT = load_inline(
-            name="hist_h100_ext_v49_128x512_pre2_cl1",
+            name="hist_h100_ext_v50_128x1024_pre3_bfe",
             cpp_sources="",
             cuda_sources=_CUDA_SRC,
             extra_cuda_cflags=["-O3", "--use_fast_math"],

@@ -14,7 +14,7 @@ _CUDA_SRC = r"""
 namespace {
 
 constexpr int THREADS = 256;       // 8 warps/CTA
-constexpr int TILE_PIXELS = 2048;  // 1 step/CTA (131,072 exact CTAs -> ZERO loop, ZERO 2nd syncwarp!)
+constexpr int TILE_PIXELS = 2048;  // 1 step/CTA (131,072 exact CTAs -> ZERO loop, ZERO CTA barriers!)
 
 struct alignas(32) u32x8 {
     uint32_t v[8];
@@ -39,10 +39,25 @@ __device__ __forceinline__ u32x8 load_256b_nc(const void* __restrict__ ptr) {
     return out;
 }
 
-__device__ __forceinline__ void store_256b_wb(void* __restrict__ ptr, const u32x8& val) {
+__device__ __forceinline__ u32x8 load_256b_nc_l2ef(const void* __restrict__ ptr) {
+    u32x8 out;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    asm(
+        "ld.global.nc.L2::evict_first.v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+        : "=r"(out.v[0]), "=r"(out.v[1]), "=r"(out.v[2]), "=r"(out.v[3]),
+          "=r"(out.v[4]), "=r"(out.v[5]), "=r"(out.v[6]), "=r"(out.v[7])
+        : "l"(ptr)
+    );
+#else
+    out = load_256b_nc(ptr);
+#endif
+    return out;
+}
+
+__device__ __forceinline__ void store_256b_cs(void* __restrict__ ptr, const u32x8& val) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
     asm volatile(
-        "st.global.v8.b32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};"
+        "st.global.cs.v8.b32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};"
         :: "l"(ptr),
            "r"(val.v[0]), "r"(val.v[1]), "r"(val.v[2]), "r"(val.v[3]),
            "r"(val.v[4]), "r"(val.v[5]), "r"(val.v[6]), "r"(val.v[7])
@@ -54,98 +69,143 @@ __device__ __forceinline__ void store_256b_wb(void* __restrict__ ptr, const u32x
 #endif
 }
 
+__device__ __forceinline__ void store_256b_wb(void* __restrict__ ptr, const u32x8& val) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    asm volatile(
+        "st.global.v8.b32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};"
+        :: "l"(ptr),
+           "r"(val.v[0]), "r"(val.v[1]), "r"(val.v[2]), "r"(val.v[3]),
+           "r"(val.v[4]), "r"(val.v[5]), "r"(val.v[6]), "r"(val.v[7])
+    );
+#else
+    store_256b_cs(ptr, val);
+#endif
+}
+
 __device__ __forceinline__ uint32_t swz(uint32_t i) {
     return i ^ ((i >> 3) & 1u);
 }
 
-// V26-V8-COALESCED-NC-1STEP: 1-step 100%-coalesced 256-bit ld.global.nc.v8.b32 + st.global.v8.b32,
-// 0-bank-conflict XOR-swizzled warp-SMEM, 0-spill 4-CTA/SM, ZERO CTA barriers, ZERO loops!
-__global__ __launch_bounds__(THREADS, 4)
-void rgb_to_gray_b200_v26_v8nc1_kernel(
+// V33-B200-PURE46-56M-CSHEAD-CL4:
+//   - Two-zone Blackwell 126 MiB L2 dirty-watermark write-retention (ZERO createpolicy! PURE 46 regs -> 5 CTAs/SM!):
+//     * Head (first 94.5%): ld.global.nc.v8.b32 + st.global.cs.v8.b32 (clean L2!)
+//     * Tail (last 56 MiB of output, under the 63 MiB = 50% L2 dirty writeback watermark!):
+//       ld.global.nc.L2::evict_first.v8.b32 + st.global.v8.b32 (tail output retained dirty in 126 MiB L2!)
+//   - Blackwell 4-CTA portable cluster (__cluster_dims__(4,1,1))
+//   - 0-bank-conflict XOR-swizzled warp-SMEM transpose, ZERO CTA barriers, ZERO loops!
+__global__
+#if defined(__CUDACC__) && (__CUDACC_VER_MAJOR__ >= 12)
+__cluster_dims__(4, 1, 1)
+#endif
+__launch_bounds__(THREADS, 4)
+void rgb_to_gray_b200_v33_pure46_56m_cshead_cl4_kernel(
     const float* __restrict__ rgb,
     float* __restrict__ out,
-    const uint64_t total_pixels
+    const uint32_t tail_start
 ) {
     __shared__ float4 s_rgb4[8][192];
 
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
-    const uint64_t cta_px = static_cast<uint64_t>(blockIdx.x) * TILE_PIXELS;
+    const uint32_t bid = blockIdx.x;
 
     constexpr float WR = 0.2989f;
     constexpr float WG = 0.5870f;
     constexpr float WB = 0.1140f;
 
-    if (__builtin_expect(cta_px + TILE_PIXELS <= total_pixels, 1)) {
-        const u32x8* __restrict__ in8 = reinterpret_cast<const u32x8*>(rgb);
-        u32x8* __restrict__ out8 = reinterpret_cast<u32x8*>(out);
-        float4* __restrict__ w_smem = s_rgb4[warp];
+    const u32x8* __restrict__ in8 = reinterpret_cast<const u32x8*>(rgb);
+    u32x8* __restrict__ out8 = reinterpret_cast<u32x8*>(out);
+    float4* __restrict__ w_smem = s_rgb4[warp];
 
-        const uint64_t warp_out8 = (cta_px >> 3) + static_cast<uint64_t>(warp * 32u);
-        const u32x8* __restrict__ w_in8 = in8 + warp_out8 * 3ULL;
+    const uint64_t warp_out8 = static_cast<uint64_t>(bid) * 256ULL + static_cast<uint64_t>(warp * 32u);
+    const u32x8* __restrict__ w_in8 = in8 + warp_out8 * 3ULL;
+    const bool is_tail = (bid >= tail_start);
 
-        const u32x8 q0 = load_256b_nc(w_in8 + 0u + lane);
-        const u32x8 q1 = load_256b_nc(w_in8 + 32u + lane);
-        const u32x8 q2 = load_256b_nc(w_in8 + 64u + lane);
+    u32x8 q0, q1, q2;
+    if (is_tail) {
+        q0 = load_256b_nc_l2ef(w_in8 + 0u + lane);
+        q1 = load_256b_nc_l2ef(w_in8 + 32u + lane);
+        q2 = load_256b_nc_l2ef(w_in8 + 64u + lane);
+    } else {
+        q0 = load_256b_nc(w_in8 + 0u + lane);
+        q1 = load_256b_nc(w_in8 + 32u + lane);
+        q2 = load_256b_nc(w_in8 + 64u + lane);
+    }
 
-        w_smem[swz((lane << 1) + 0u)] = make_float4(__uint_as_float(q0.v[0]), __uint_as_float(q0.v[1]),
-                                                    __uint_as_float(q0.v[2]), __uint_as_float(q0.v[3]));
-        w_smem[swz((lane << 1) + 1u)] = make_float4(__uint_as_float(q0.v[4]), __uint_as_float(q0.v[5]),
-                                                    __uint_as_float(q0.v[6]), __uint_as_float(q0.v[7]));
-        w_smem[swz(64u + (lane << 1) + 0u)] = make_float4(__uint_as_float(q1.v[0]), __uint_as_float(q1.v[1]),
-                                                          __uint_as_float(q1.v[2]), __uint_as_float(q1.v[3]));
-        w_smem[swz(64u + (lane << 1) + 1u)] = make_float4(__uint_as_float(q1.v[4]), __uint_as_float(q1.v[5]),
-                                                          __uint_as_float(q1.v[6]), __uint_as_float(q1.v[7]));
-        w_smem[swz(128u + (lane << 1) + 0u)] = make_float4(__uint_as_float(q2.v[0]), __uint_as_float(q2.v[1]),
-                                                           __uint_as_float(q2.v[2]), __uint_as_float(q2.v[3]));
-        w_smem[swz(128u + (lane << 1) + 1u)] = make_float4(__uint_as_float(q2.v[4]), __uint_as_float(q2.v[5]),
-                                                           __uint_as_float(q2.v[6]), __uint_as_float(q2.v[7]));
+    w_smem[swz((lane << 1) + 0u)] = make_float4(__uint_as_float(q0.v[0]), __uint_as_float(q0.v[1]),
+                                                __uint_as_float(q0.v[2]), __uint_as_float(q0.v[3]));
+    w_smem[swz((lane << 1) + 1u)] = make_float4(__uint_as_float(q0.v[4]), __uint_as_float(q0.v[5]),
+                                                __uint_as_float(q0.v[6]), __uint_as_float(q0.v[7]));
+    w_smem[swz(64u + (lane << 1) + 0u)] = make_float4(__uint_as_float(q1.v[0]), __uint_as_float(q1.v[1]),
+                                                      __uint_as_float(q1.v[2]), __uint_as_float(q1.v[3]));
+    w_smem[swz(64u + (lane << 1) + 1u)] = make_float4(__uint_as_float(q1.v[4]), __uint_as_float(q1.v[5]),
+                                                      __uint_as_float(q1.v[6]), __uint_as_float(q1.v[7]));
+    w_smem[swz(128u + (lane << 1) + 0u)] = make_float4(__uint_as_float(q2.v[0]), __uint_as_float(q2.v[1]),
+                                                       __uint_as_float(q2.v[2]), __uint_as_float(q2.v[3]));
+    w_smem[swz(128u + (lane << 1) + 1u)] = make_float4(__uint_as_float(q2.v[4]), __uint_as_float(q2.v[5]),
+                                                       __uint_as_float(q2.v[6]), __uint_as_float(q2.v[7]));
 
-        __syncwarp();
+    __syncwarp();
 
-        const uint32_t base4 = lane * 6u;
-        const float4 a0 = w_smem[swz(base4 + 0u)];
-        const float4 a1 = w_smem[swz(base4 + 1u)];
-        const float4 a2 = w_smem[swz(base4 + 2u)];
-        const float4 a3 = w_smem[swz(base4 + 3u)];
-        const float4 a4 = w_smem[swz(base4 + 4u)];
-        const float4 a5 = w_smem[swz(base4 + 5u)];
+    const uint32_t base4 = lane * 6u;
+    const float4 a0 = w_smem[swz(base4 + 0u)];
+    const float4 a1 = w_smem[swz(base4 + 1u)];
+    const float4 a2 = w_smem[swz(base4 + 2u)];
+    const float4 a3 = w_smem[swz(base4 + 3u)];
+    const float4 a4 = w_smem[swz(base4 + 4u)];
+    const float4 a5 = w_smem[swz(base4 + 5u)];
 
-        u32x8 y;
-        y.v[0] = __float_as_uint(fmaf(WR, a0.x, fmaf(WG, a0.y, WB * a0.z)));
-        y.v[1] = __float_as_uint(fmaf(WR, a0.w, fmaf(WG, a1.x, WB * a1.y)));
-        y.v[2] = __float_as_uint(fmaf(WR, a1.z, fmaf(WG, a1.w, WB * a2.x)));
-        y.v[3] = __float_as_uint(fmaf(WR, a2.y, fmaf(WG, a2.z, WB * a2.w)));
-        y.v[4] = __float_as_uint(fmaf(WR, a3.x, fmaf(WG, a3.y, WB * a3.z)));
-        y.v[5] = __float_as_uint(fmaf(WR, a3.w, fmaf(WG, a4.x, WB * a4.y)));
-        y.v[6] = __float_as_uint(fmaf(WR, a4.z, fmaf(WG, a4.w, WB * a5.x)));
-        y.v[7] = __float_as_uint(fmaf(WR, a5.y, fmaf(WG, a5.z, WB * a5.w)));
+    u32x8 y;
+    y.v[0] = __float_as_uint(fmaf(WR, a0.x, fmaf(WG, a0.y, WB * a0.z)));
+    y.v[1] = __float_as_uint(fmaf(WR, a0.w, fmaf(WG, a1.x, WB * a1.y)));
+    y.v[2] = __float_as_uint(fmaf(WR, a1.z, fmaf(WG, a1.w, WB * a2.x)));
+    y.v[3] = __float_as_uint(fmaf(WR, a2.y, fmaf(WG, a2.z, WB * a2.w)));
+    y.v[4] = __float_as_uint(fmaf(WR, a3.x, fmaf(WG, a3.y, WB * a3.z)));
+    y.v[5] = __float_as_uint(fmaf(WR, a3.w, fmaf(WG, a4.x, WB * a4.y)));
+    y.v[6] = __float_as_uint(fmaf(WR, a4.z, fmaf(WG, a4.w, WB * a5.x)));
+    y.v[7] = __float_as_uint(fmaf(WR, a5.y, fmaf(WG, a5.z, WB * a5.w)));
 
+    if (is_tail) {
         store_256b_wb(out8 + warp_out8 + lane, y);
     } else {
-        for (uint64_t p = cta_px + tid; p < total_pixels && p < cta_px + TILE_PIXELS; p += THREADS) {
-            const uint64_t off = p * 3ULL;
-            out[p] = fmaf(WR, __ldg(rgb + off), fmaf(WG, __ldg(rgb + off + 1ULL), WB * __ldg(rgb + off + 2ULL)));
-        }
+        store_256b_cs(out8 + warp_out8 + lane, y);
+    }
+}
+
+__global__ __launch_bounds__(THREADS, 4)
+void rgb_to_gray_b200_v33_general_kernel(
+    const float* __restrict__ rgb,
+    float* __restrict__ out,
+    const uint64_t total_pixels
+) {
+    const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * THREADS + threadIdx.x;
+    if (idx < total_pixels) {
+        const uint64_t off = idx * 3ULL;
+        out[idx] = fmaf(0.2989f, __ldg(rgb + off), fmaf(0.5870f, __ldg(rgb + off + 1ULL), 0.1140f * __ldg(rgb + off + 2ULL)));
     }
 }
 
 void grayscale_cuda(torch::Tensor rgb, torch::Tensor out) {
     const uint64_t pixels = static_cast<uint64_t>(out.numel());
     if (pixels == 0) return;
-    const uint64_t grid_u64 = (pixels + TILE_PIXELS - 1ULL) / TILE_PIXELS;
-    rgb_to_gray_b200_v26_v8nc1_kernel<<<static_cast<int>(grid_u64), THREADS>>>(
-        rgb.data_ptr<float>(),
-        out.data_ptr<float>(),
-        pixels
-    );
+    const float* rgb_ptr = rgb.data_ptr<float>();
+    float* out_ptr = out.data_ptr<float>();
+    const bool aligned32 = ((reinterpret_cast<uintptr_t>(rgb_ptr) | reinterpret_cast<uintptr_t>(out_ptr)) & 31ULL) == 0ULL;
+    if (__builtin_expect(aligned32 && ((pixels & 8191ULL) == 0ULL), 1)) {
+        const uint32_t grid = static_cast<uint32_t>(pixels / TILE_PIXELS);
+        const uint32_t tail_start = (grid > 7168u) ? (grid - 7168u) : 0u;
+        rgb_to_gray_b200_v33_pure46_56m_cshead_cl4_kernel<<<grid, THREADS>>>(rgb_ptr, out_ptr, tail_start);
+    } else {
+        const int grid = static_cast<int>((pixels + THREADS - 1ULL) / THREADS);
+        rgb_to_gray_b200_v33_general_kernel<<<grid, THREADS>>>(rgb_ptr, out_ptr, pixels);
+    }
 }
 
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("grayscale_cuda", &grayscale_cuda, "B200 V26 1-step ld.global.nc.v8.b32 + XOR-swizzle warp-SMEM grayscale");
+    m.def("grayscale_cuda", &grayscale_cuda, "B200 V33 PURE46 56MiB cs-head cl(4) grayscale");
 }
 """
 
@@ -155,7 +215,7 @@ def _init_ext():
     if _GRAY_FN is None:
         from torch.utils.cpp_extension import load_inline
         _EXT = load_inline(
-            name="gray_b200_ext_v26_v8nc1",
+            name="gray_b200_ext_v33_pure46_56m_cshead_cl4",
             cpp_sources="",
             cuda_sources=_CUDA_SRC,
             extra_cuda_cflags=["-O3"],

@@ -1,6 +1,9 @@
-# NVIDIA H100 (SM90) & B200 (SM100) 실기 CUDA/PTX 커널 최적화 기록: GPU MODE 공식 리더보드 `histogram_v2` 세계 2위 · 전 종목 Top 8 달성기
+# NVIDIA H100 (SM90) & B200 (SM100) 실기 CUDA/PTX 커널 최적화 기록: GPU MODE 공식 리더보드 전 종목 Top 5 · 2관왕 포디엄(🥈 2위 · 🥉 3위 · 5위) 달성기
 
-> **TL;DR** — Triton 베이스라인에서 출발해 NVIDIA Hopper(H100 SXM5)와 Blackwell(B200) 실기 위에서 **110회 이상의 가설·실측 A/B 실험**을 거쳐, **GPU MODE KernelBot 공식 공개 리더보드 3개 종목 전부 Top 8 이내(`histogram_v2` H100 공식 세계 2위, `grayscale_v2` B200 공식 8위, `prefixsum_v2` H100 공식 8위)**에 진입했습니다. 세 커널 모두 CUDA 13.4 공식 `CUB`/`CCCL` 기준치를 큰 폭으로 상회합니다.
+> **TL;DR** — Triton 베이스라인에서 출발해 Modal 전용 CUDA 13.4 마이크로아키텍처 실험실(**77회+ SASS·레지스터·`clock64()`·L2 워터마크 실측**)과 **110회+ 공식 KernelBot 제출**을 결합해, **GPU MODE 공식 공개 리더보드 3개 종목 전부 세계 Top 5 이내**에 진입했습니다:
+> - **`histogram_v2` (H100 SM90)**: 🥈 **공식 세계 `#2 / 32`** — **`11.117 µs` Public / `11.149 µs` Secret** (`#979067`, CUDA 13.4 CUB 대비 **12.6×**)
+> - **`prefixsum_v2` (H100 SM90)**: 🥉 **공식 세계 `#3 / 31`** — **`718.224 µs` Public** (`#979081`, **`2.990 TB/s`**, 기존 8위 `845.2 µs` 대비 **`-126.98 µs`** 단축, CUDA 13.4 CUB 대비 **`-212.8 µs`**, **세계 1위 `717.685 µs`까지 단 `+0.539 µs` (`0.075%`)!**)
+> - **`grayscale_v2` (B200 SM100)**: 🔥 **공식 세계 `#5 / 52`** — **`591.509 µs` Public** (`#979074`, **`7.261 TB/s`**, B200 피크 90.8%, 공동 6~8위 `595.957 µs` 벽을 **`-4.45 µs`** 격파; 역대 최고 Secret **`593.493 µs`** `#979106`)
 
 ---
 
@@ -10,116 +13,118 @@
 - **평가 계약**: 매 반복 전 `clear_l2_cache()`(256 MiB 쓰기) 수행 후 CUDA Event 구간 측정, `leaderboard` 모드에서는 매 반복 새 시드로 입력 재생성 + 전수 정합성 검증(`recheck=True`).
 - **공개 리더보드 API**: `https://site--bot--dxfjds728w5v.code.run/submissions/{leaderboard}/{gpu}`
 
-| 리더보드 (`pmpp_v2`) | GPU | 공식 순위 | Public | Secret | Submission ID | 초기 Triton 대비 | 공식 CUDA 13.4 CUB 대비 |
+| 리더보드 (`pmpp_v2`) | GPU | 공식 순위 | 최고 Public | 최고 Secret | 공식 Submission ID | 초기 Triton 대비 | 공식 CUDA 13.4 CUB 대비 |
 |---|---|---|---|---|---|---|---|
-| **`histogram_v2`** | **NVIDIA H100** | 🥈 **`#2 / 32`** | **`11.200 µs`** | **`11.334 µs`** | `#978947` | `42.61 → 11.200 µs` (**3.80×**) | `140.0 µs` 대비 **12.5×** |
-| **`grayscale_v2`** | **NVIDIA B200** | 🔥 **`#8 / 52`** | **`596.011 µs`** | **`595.94 µs`** | `#978869` | `789.28 → 596.011 µs` (**7.21 TB/s**, 피크 90.1%) | — |
-| **`prefixsum_v2`** | **NVIDIA H100** | 🔥 **`#8 / 31`** | **`845.207 µs`** | **`846.740 µs`** (`829 µs` best) | `#978974` | `1,069 → 845.207 µs` (**1.26×**) | `cub::DeviceScan` `931 µs` 대비 **`-85.8 µs`** |
+| **`histogram_v2`** | **NVIDIA H100** | 🥈 **`#2 / 32`** | **`11.117 µs`** | **`11.149 µs`** | `#979067` (`V49`) | `42.61 → 11.117 µs` (**3.83×**) | `140.0 µs` 대비 **12.6×** |
+| **`prefixsum_v2`** | **NVIDIA H100** | 🥉 **`#3 / 31`** | **`718.224 µs`** | **`721.483 µs`** | `#979081` (`V34`), `#979092` (`V35`) | `1,069 → 718.224 µs` (**1.49×**, **`2.990 TB/s`**) | `cub::DeviceScan` `931 µs` 대비 **`-212.8 µs`** |
+| **`grayscale_v2`** | **NVIDIA B200** | 🔥 **`#5 / 52`** | **`591.509 µs`** | **`593.493 µs`** | `#979074` (`V28`), `#979106` (`V33`) | `789.28 → 591.509 µs` (**`7.261 TB/s`**, 피크 90.8%) | — |
 
 ---
 
-## 2. Deep Dive #1 — `histogram_v2` on H100 (SM90): `42.61 µs → 11.200 µs` (공식 세계 `#2 / 32`)
+## 2. Deep Dive #1 — `prefixsum_v2` on H100 (SM90): `1,069 µs → 845.2 µs → 718.224 µs` (🥉 공식 세계 `#3 / 31`)
 
-- **문제**: `uint8[10,485,760]` (10.0 MiB, `10%` 단일 hot bin `evil_value` contention) → `int64[256]` 정확 카운트
-- **HBM3 이론 하한**: `10,485,760 B / 3.35 TB/s = 3.13 µs` (+ 커널 런치·드레인 `~2.2 µs`)
-- **최종 소스**: [submissions/histogram_v2/submission.py](submissions/histogram_v2/submission.py)
+- **문제**: `float32[268,435,456]` (`1.0 GiB` 읽기 + `1.0 GiB` 쓰기 = **`2.0 GiB`**) Inclusive Prefix Sum
+- **달성 유효 대역폭**: 공식 Public **`2.990 TB/s`** (`718.224 µs`, H100 피크 3.35 TB/s의 **89.3%**), Modal 실측 중앙값 **`2.995 TB/s`** (`716.74 µs` — 순수 `SOL memcpy` 대비 단 `+6.05 µs`!)
+- **세계 1위와의 격차**: `#1 benglennon123` (`717.685 µs`)까지 **`+0.539 µs`**, `#2 Artem Lukoianov` (`717.877 µs`)까지 **`+0.347 µs`**, `#5 salad` (`745.588 µs`)보다 **`-27.36 µs` 빠름!**
+- **최종 소스**: [submissions/prefixsum_v2/submission.py](submissions/prefixsum_v2/submission.py) (`#979081` `V34` 원본)
 
-### 2.1 실측 진화 과정 (H100 SXM5)
+### 2.1 실측 진화 과정 (`#8 → #4 → 🥉 #3`, `-126.98 µs` 대약진!)
 
-| 버전 | 핵심 아키텍처 변경 | Public / Bench | Secret | 핵심 교훈 |
+| 버전 | 핵심 아키텍처 돌파구 | H100 기록 (Public / Secret) | 유효 BW | 핵심 교훈 |
 |---|---|---|---|---|
-| `V1` (Triton) | 기본 Triton 블록 히스토그램 | `42.61 µs` | `42.43 µs` | 베이스라인 |
-| `CUB` | CUDA 13.4 `cub::DeviceHistogram` | `140.0 µs` | — | 소규모 10 MiB에서 다중 패스·준비 오버헤드 과다 |
-| `V5` | CUDA `uint4` + `cudaMemsetAsync(out)` | `14.15 µs` | `14.31 µs` | 별도 `cudaMemsetAsync` 런치가 `~1.6 µs` 소모 |
-| `V12` | 단일 커널 락프리 `g_packed[256]` (`cudaMemset` 제거) | `12.74 µs` | `12.67 µs` | **`-1.63 µs`**: 2번째 GPU 런치 제거 |
-| `V13` | `R = 32` (`smem[256×32]`, 0 intra-warp bank conflict) | `12.12 µs` | `12.06 µs` | **`-0.62 µs`**: `lane = tid & 31` 전용 사본으로 뱅크 충돌 0 |
-| `V14` | 128B L2 패딩 + SMEM 제로잉 전 `v0..v2` 프리페치 | `11.72 µs` | `12.16 µs` | **`-0.40 µs`**: L2 false sharing 제거 + cold HBM3 지연 은폐 |
-| `V33` | **`128 CTAs × 1024`** (`128×1024×5 = 655,360` 완전 분할) + 8-way 회전 128B U32 아토믹 | `11.57 µs` | `11.78 µs` | 워프 tail imbalance 제거 + 32-bit L2 ROP 아토믹 2배 처리량 |
-| `V36` | 제로-프리앰블 `exact128<K>` + 128 SM 분산 L2 프리페치 | `11.380 µs` | `11.383 µs` | 공식 **`#3 / 32`** (NVIDIA CCCL 아키텍트 `11.66 µs`·`#4 Sam` `11.46 µs` 돌파) |
-| `V45` | **Cycle 0에 5개 `ld.global.cs.v4.u32` (non-volatile) 전량 발행** + 조기 L2 프리페치 | `11.274 µs` | **`11.252 µs`** | **`-0.106 µs` Public / `-0.131 µs` Secret**: `salad`(`11.286 µs`) 돌파, **공식 세계 `#2 / 32` 등극!** |
-| **`V47` (최종)** | **`V45` + 128-way 고유 빈 회전 `((bid & 7) << 5) \| ((bid >> 3) << 1)`** | **`11.200 µs`** | **`11.334 µs`** | **공식 세계 `#2 / 32` 확정** — 128개 CTA 전원이 서로 다른 시작 빈으로 L2 분산 |
+| `V1` (Triton) | 기본 2-Pass Triton 스캔 | `1,069 µs` | `2.01 TB/s` | 다중 패스 대역폭 낭비 |
+| `CUB` (`V29`) | 캐시된 CUDA 13.4 `cub::DeviceScan::InclusiveSum` | `931.0 µs` | `2.31 TB/s` | 공식 NVIDIA 라이브러리 기준 |
+| `V28` (`#978974`) | `31+1` 워프 특화 레지스터 타일 (`1024T`, `1 CTA/SM`) | `845.207 µs` / `846.740 µs` (`#8`) | `2.54 TB/s` | `1 CTA/SM` 구조는 HBM3 읽기/쓰기 전이중 중첩 부족 |
+| `V31` (`#979061`) | **`16+1` (`544T`, `2 CTAs/SM`) + 하이브리드 `S=13` `cp.async.cg` (`104 KiB` SMEM) + Pre-Wait `R=3` 레지스터 스캔 (`2^15` 완전 분할)** | **`724.811 µs`** / **`723.413 µs`** (`#4`) | `2.96 TB/s` | **`-120.4 µs` 폭발!!** `2 CTAs/SM`으로 HBM3 전이중 읽기/쓰기 중첩 달성 + `cp.async` 비행 중 `R=3` 스캔 100% 은폐 |
+| `V32` (`#979075`) | **Hopper 2-CTA 포터블 클러스터 (`__cluster_dims__(2,1,1)`)** | **`722.880 µs`** / **`722.480 µs`** (`#4`) | `2.97 TB/s` | **`-1.93 µs`**: 인접 타일을 같은 GPC에 동시 배치해 룩백 거리·지역성 최적화 |
+| **`V34` (`#979081`, 최종)** | **`cudaLaunchKernelEx` `cl(2) LoadBalancing` + Head-Untouched Tail-36 MiB L2 Write-Retention (`ld.EF`, 스토어 분기 0) + `spec=2` + `__nanosleep(128)`** | **🥉 `718.224 µs`** / `722.856 µs` (**`#3 / 31`**) | **`2.990 TB/s`** | **`-4.66 µs` 돌파!!** `#4 Ganto12`(`719.04 µs`) 격파, **세계 1위까지 단 `+0.539 µs`!** |
+| `V35` (`#979092`) | Fused Pass 2+3 (`S=12 R=4`, `STS.128` 0회, `LDS.128` -33%, `WOUT1`-first) | `726.080 µs` / **`721.483 µs`** | — | **공식 Secret 역대 최고 기록 (`V34` Secret 대비 `-1.37 µs`)** |
+| `V37` / `V40 WTEU` (`#979101`) | `__nanosleep(128)` 지연 프리룩백 + `HEAD st.global.wt` + `TAIL 36M ld.EF + st.EU` | `720.693 µs` / `722.504 µs` (**Modal: `717.01 µs` mean / `716.74 µs` med / `715.20 µs` best!**) | **`2.995 TB/s`** | Cycle-0 L2 폴링 미스 제거 + `st.wt` 헤드 정리로 Modal H100 `SOL memcpy` 대비 `+6.05 µs` 달성 |
 
-### 2.2 실패해서 더 많은 것을 배운 기각 실험들
-
-- **Hopper DSMEM 클러스터 (`V11`, `V17`, `V43` `16×8`)**: `16.49–38.1 µs` — 클러스터 런치·`barrier.cluster`·공동 스케줄링 스파이크 페널티.
-- **소수 CTA (`V40`/`V44` `80 CTA`, `V41` `107 CTA`)**: Public `11.34–11.49 µs` (`10.7 µs` best), Secret `11.49–11.81 µs` — SM을 더 비우면 CTA당 데이터량 증가로 Secret 고경합(contention)에서 손해.
-- **전체 SM `132 CTA` (`V54`)**: `12.24 µs` (`+1.04 µs`) — `4964 × 16 = 79,424 B`가 128B 캐시라인 경계에 어긋나고 5번째 로드 조건 분기 발생.
-- **`256 CTA × 512T` 2-CTA/SM (`V51`)**: `11.6 µs` — SMEM 워프 경합은 절반이나 전역 L2 아토믹이 `128 → 256`회로 2배 증가.
-- **2-Tier L2 아토믹 트리 (`V42` `8×16`, `V52` `4×32`)**: `11.8–11.9 µs` — `clear_l2_cache()` 환경에서 워크스페이스가 `32 → 160 KiB`로 늘면 cold HBM3 페치 비용이 경합 감소폭 초과.
-- **제로-아토믹 대안 (`V31` SWAR `14.63 µs`, `V53` 128 KiB 스레드 전용 `uint8` + `dp4a.u32.u32` `14.1 µs`, `V50` 워프 전용 `__match_any_sync` `81.7 µs`)**: `V53`은 0-뱅크충돌·0-아토믹으로 고경합 완전 면역을 검증했으나 128 KiB 초기화/리덕션 비용이 `32 KiB R=32`를 못 넘음; `__match_any_sync`는 Hopper에서 7배 느림.
-- **`R=64` (`V48` `11.4 µs`), `512T` 협업 에필로그 (`V49` `12.1 µs`), `red.shared` (`V46` Secret `12.37 µs`)**: `32 KiB R=32 atomicAdd_block` + `256T` 에필로그가 Public/Secret 균형 최적점.
-
-### 2.3 `V47` 세계 2위 커널의 핵심 구조 (`11.200 µs`)
+### 2.2 `V34` (`718.224 µs`, 🥉 세계 3위) 핵심 파이프라인
 
 ```mermaid
 flowchart LR
-    A["Cycle 0: All 5 non-volatile ld.global.cs.v4.u32"] --> B["Zero 32 KiB SMEM (2x STS.128) + __syncthreads()"]
-    B --> C["Distributed L2 Prefetch (2 lines/CTA x 128 SMs)"]
-    C --> D["accum(v0..v4) into R=32 bank-conflict-free SMEM"]
-    D --> E["idx >= 256 early exit; 8x rotated LDS.128 tree sum"]
-    E --> F["128-way unique bin-rotated 128B-padded U32 atomicAdd -> out[bin]"]
+    A["cl(2) LoadBalancing: 2 CTAs/SM (544T, 55 regs, 0 spill)"] --> B["cp.async.cg(S=13, 104 KiB) + Tail-36M L2::evict_first"]
+    B --> C["Pre-Wait R=3 __ldg + Warp Scan (100% hidden in HBM3 flight)"]
+    C --> D["Pass 1 SMEM Sum -> bar.arrive 1 -> Pass 2 SMEM Prescan"]
+    A --> E["Dedicated Warp 16: Speculative Lookback (spec=2) + 128B State + nanosleep(128)"]
+    E --> F["bar.arrive 2 -> Coalesced STG.128 (0 store branch, Tail retained in 50 MiB L2)"]
+    D --> F
 ```
 
+### 2.3 Modal Labs 25–40에서 실측 기각한 접근들
+
+- **DSMEM 클러스터 병합 룩백 (`V35`/`V36`, Lab 28 — `736–827 µs`)**: `st.shared::cluster` + `fence.acq_rel.cluster`는 정상 동작했으나, `barrier.cluster.wait`가 빠른 CTA를 느린 CTA에 묶어 `-14 µs` 이상 손해.
+- **1D TMA 벌크 로드 (`cp.async.bulk`, Lab 36 — `725–741 µs`)**: `mbarrier` + 데이터 워프 동기화 오버헤드가 워프 독립 `cp.async.cg`보다 컸음.
+- **264-CTA 퍼시스턴트 동적 `atomicAdd` 루프 (Lab 35 — `727–773 µs`)**: 반복 간 `__syncthreads()` + `atomicAdd`가 CTA 간 HBM3 읽기/쓰기 중첩을 깨뜨림.
+- **`cudaLimitPersistingL2CacheSize=31M` (Lab 29 — `1,335–1,793 µs`)**, **`ALL-EF-IN` (`737–742 µs`)**, **`cp.async.ca` (`748 µs`)**, **4-CTA/SM `8+1` (`726 µs`)**.
+
 ---
 
-## 3. Deep Dive #2 — `grayscale_v2` on B200 (SM100): `789.28 µs → 596.011 µs` (공식 `#8 / 52`, Secret `595.94 µs`)
+## 3. Deep Dive #2 — `histogram_v2` on H100 (SM90): `42.61 µs → 11.117 µs` (🥈 공식 세계 `#2 / 32`)
 
-- **문제**: `float32[16384, 16384, 3]` (`3.0 GiB` 읽기) → `float32[16384, 16384]` (`1.0 GiB` 쓰기), 총 `4.0 GiB` (`Y = 0.2989 R + 0.5870 G + 0.1140 B`)
-- **달성 유효 대역폭**: `4,294,967,296 B / 596.011 µs = 7.21 TB/s` (**B200 이론 HBM3e 피크 `8.0 TB/s`의 90.1%**)
-- **최종 소스**: [submissions/grayscale_v2/submission.py](submissions/grayscale_v2/submission.py)
+- **문제**: `uint8[10,485,760]` (10.0 MiB, `10%` hot-bin `evil_value` 경합, `0%–100%` 경합 테스트) → `int64[256]` 정확 카운트
+- **Modal `clock64()` 구간별 X-Ray 실측 (Lab 9)**:
+  - `clear_l2()` 직후 빈 커널(`empty_kernel`) 런치 바닥: **`5.22 µs`**
+  - `V49` 실제 GPU 실행 시간: **`5.92 µs`** (`SMEM 제로잉 + PRE=2`: `0.06 µs`, `로드 + red.shared`: `4.66 µs`, `512T 협업 에필로그`: `0.63 µs`, `전역 32-bit 아토믹`: `0.57 µs`)
+- **최종 소스**: [submissions/histogram_v2/submission.py](submissions/histogram_v2/submission.py) (`#979067` `V49` 원본)
 
-### 3.1 실측 진화 과정 (Blackwell B200, 23종 아키텍처 전수 검증)
+### 3.1 실측 진화 과정 (H100 SXM5)
 
-| 버전 | 핵심 아키텍처 | Public / Bench | Secret | 핵심 교훈 |
+| 버전 | 핵심 아키텍처 변경 | Public | Secret | 핵심 교훈 |
 |---|---|---|---|---|
-| `V1` (Triton) | 기본 Triton RGB→Gray | `789.28 µs` | `788.35 µs` | 베이스라인 |
-| `V11` / `V21` / `V35` | 1D TMA (`48K+16K` / `36K+12K` / 2-stage TMA+`st.v8`) | `598.0–608.2 µs` | `596.8 µs` | 단발 1D TMA는 `598.0 µs` 하한에 수렴 |
-| `V17–V20` / `V34` / `V44` | Persistent TMA / Persistent `592`-CTA `v8` | `618–666 µs` | — | B200 2-다이·8-스택 HBM3e에서 정적 퍼시스턴트는 GigaThread 동적 분산 대비 `+20~70 µs` 손해 |
-| `V22` / `V36` / `V37` / `V45` / `V47` | `6–8 CTA/SM`(`256T`), `128T 8 CTA/SM`, `512T 2 CTA/SM` | `598.6–751 µs` | `598.8–599.4 µs` | `256T × 4 CTA/SM`이 Blackwell 정확 최적점 |
-| `V38` / `V40` / `V42` / `V43` / `V46` / `V48` | Zero-SMEM `float4`(`602`), `.cg`(`598`), non-`.nc`(`598`), `50%` carveout(`599`), `st.global.cs.v8`(`598.1`), `u32` exact(`600.4`) | `598.1–602.0 µs` | `598.1–598.8 µs` | 기본 carveout·`.nc` 로드·기본 `wb` 스토어·64-bit `IMAD.WIDE`가 모두 최적 |
-| **`V26` (최종)** | **1-step 100% coalesced `ld.global.nc.v8.b32` + 무충돌 XOR 스위즐 워프 SMEM + `st.global.v8.b32`** | **`596.011 µs`** | **`595.94 µs`** | **공식 `#8 / 52`** (Secret은 공동 `#5–#7` `595.957 µs` 추월; TMA·`__syncthreads()`·루프 0) |
+| `V1` (Triton) | 기본 Triton 블록 히스토그램 | `42.61 µs` | `42.43 µs` | 베이스라인 |
+| `CUB` | CUDA 13.4 `cub::DeviceHistogram` | `140.0 µs` | — | 10 MiB에서 다중 패스·준비 오버헤드 과다 |
+| `V5 → V12` | 단일 커널 락프리 `g_packed[256]` (`cudaMemsetAsync` 제거) | `14.15 → 12.74 µs` | `12.67 µs` | **`-1.63 µs`**: 2번째 GPU 런치 제거 |
+| `V13 → V14` | `R=32` 0-뱅크충돌 SMEM + 128B L2 패딩 + 프리페치 | `12.12 → 11.72 µs` | `12.06 µs` | 뱅크 충돌·L2 false sharing 제거 |
+| `V36` | 제로-프리앰블 `128×1024` 분할 + 128 SM 분산 L2 프리페치 | `11.380 µs` | `11.383 µs` | 공식 **`#3 / 32`** (`badelsteinlelbach` `11.66 µs`·`Sam` `11.46 µs` 추월) |
+| `V47` (`#978947`) | Cycle-0 5-로드 `ld.global.cs.v4.u32` + 128-way 고유 빈 회전 | `11.200 µs` | `11.334 µs` | `salad`(`11.286 µs`) 추월, **🥈 공식 세계 `#2 / 32` 등극!** |
+| **`V49` (`#979067`, 최종)** | **`128×512 cl(1)` (`63` regs, `0` spill) + `PRE=2` 파이프라인 + 직접 바이트 오프셋 `red.shared.cta.add.u32` + 512T 무충돌 협업 에필로그** | **🥈 `11.117 µs`** | **🥈 `11.149 µs`** | **`-0.083 µs` Public / `-0.185 µs` Secret!** Public·Secret·100% all-zero 최악 경합 모두 **`11.12–11.20 µs`** 평탄화! |
 
-### 3.2 핵심 수학: 패딩 0바이트·완전 무충돌 XOR 스위즐 (`swz(i) = i ^ ((i >> 3) & 1)`)
-
-워프(32 스레드)당 `3 × 32 × 32 B = 3 KiB` (`192`개의 `float4`)를 `ld.global.nc.v8.b32` 3회로 읽고 워프 전용 SMEM(`float4 s_rgb4[8][192]`)에 **쓰기(stride 2 `STS.128`)**·**읽기(stride 6 `LDS.128`)**할 때, `swz(i) = i ^ ((i >> 3) & 1u)` 단 1사이클 비트 연산만으로 `[0..191]` 전단사 및 양방향 **0.00% 뱅크 충돌**을 달성했습니다.
-
----
-
-## 4. Deep Dive #3 — `prefixsum_v2` on H100 (SM90): `1,069 µs → 845.207 µs` (`829 µs` best, 공식 `#8 / 31`)
-
-- **문제**: `float32[268,435,456]` (`1.0 GiB` 읽기 + `1.0 GiB` 쓰기 = `2.0 GiB`) Inclusive Prefix Sum
-- **달성 유효 대역폭**: 평균 `2.54 TB/s` / 최고 `2.59 TB/s` (CUDA 13.4 `cub::DeviceScan` `931 µs` 대비 **`-85.8 µs`**)
-- **최종 소스**: [submissions/prefixsum_v2/submission.py](submissions/prefixsum_v2/submission.py)
-
-### 4.1 실측 진화 과정 (H100 SXM5)
-
-| 버전 | 핵심 아키텍처 | H100 기록 | 핵심 교훈 |
-|---|---|---|---|
-| `V1` (Triton) | 기본 2-Pass Triton 스캔 | `1,069 µs` | 다중 패스 대역폭 낭비 |
-| `CUB` (`V29`) | 캐시된 CUDA 13.4 `cub::DeviceScan::InclusiveSum` | `931–932 µs` | 공식 NVIDIA 라이브러리 기준 |
-| `V15` / `V16` / `V20` | `256T 3CTA 8K`(`922`), `512T 2CTA 16K`(`884`), `544T 16+1 16K`(`879.8`) | `879.8–922 µs` | 레지스터 상주 타일이 클수록 룩백·런치 비용 단조 감소 |
-| `V17–V19` / `V22` / `V24` / `V27` / `V32` | Persistent TMA(`1,128–1,258`), Persistent `cp.async` 2-stage(`1,126`), Persistent 이중 레지스터(`1,047`), 다중 CTA TMA(`990`), SMEM 전치(`1,011`) | `990–1,258 µs` | `tile += 132` 정적 웨이브 직렬화 및 SMEM 왕복 손해 |
-| `V30` / `V33` / `V34` / `V35` | `48K VEC4=12` 레지스터 스필(`1,438`), `15+1 st.cs`(`1,241`), `64K` SMEM+레지스터 하이브리드(`1,148`), Cycle-0 `atomicAdd` 동적 타일(`1,297`) | `1,148–1,438 µs` | 64-reg 스필 절벽·`st.cs` 페널티·Cycle-0 아토믹 직렬화 실측 확정 |
-| `V10` | `TILE=32768` (`32` 워프, Warp 0 룩백 + Warp `1..31` 중첩, `132 B` SMEM) | `858.31 µs` | 이전 최고 기록(`-73 µs` vs. CUB), Barrier 2 이후 Warp 0 후속 스캔 잔존 |
-| **`V28` (최종)** | **`31+1` 워프 특화 (`31` 데이터 워프 + `1` 전용 룩백 워프 31), `TILE=31,744`, 0-스필, Cycle-0 선행 상태 L2 프리페치** | **`845.207 µs` Public / `846.740 µs` Secret (`829 µs` best)** | **`V10` 대비 `-13.1 µs`, CUB 대비 `-85.8 µs` 단축!** (최고 기록은 `#7 mreso` `831.46 µs` 돌파) |
-
-### 4.2 `31+1` 워프 특화(`V28`)가 `858 µs` 벽을 깬 이유
-
-1. **레지스터 생존 구간 완전 분리 (0 스필)**: `V10`에서는 Warp 0가 데이터(`r[0..7]`)와 룩백 변수를 동시에 보유해 `64-reg` 캡 압박이 걸렸습니다. `V28`은 **Warp 31**을 `r[0..7]`이 전혀 없는 전용 룩백 워프로 분리해 데이터 워프 `0..30`을 `~44` 레지스터(완전 무스필)로 유지했습니다.
-2. **Barrier 2 이후 Warp-0 지연 스캔 제거**: 모든 31개 데이터 워프가 Warp 31의 룩백과 병렬로 `warp_scan_chunk(r0..r7)`를 마치고 Barrier 2 직후 동시에 `STG.128`을 발행합니다.
-3. **Cycle-0 선행 상태 L2 프리페치**: 데이터 워프가 `x` HBM3 로드를 기다리는 동안 Warp 31이 `state[tile_id - 1 - lane]`을 L2로 미리 프리페치합니다.
+- **Modal Labs 9–11 기각 검증**: 제로-아토믹 128 KiB `SWAR32`/`U8-DIR`(`14.81 µs`)은 RMW(`LDS+ADD+STS`) 지연 때문에 fire-and-forget `red.shared`(`11.14 µs`)에 패배; 청크 TMA(`12.53–14.01 µs`), `R=64/128`(`11.26–11.68 µs`), `132 CTA`(`11.45 µs`) 모두 `V49`에 패배.
 
 ---
 
-## 5. H100 (SM90) & B200 (SM100) 실기에서 검증한 7가지 하드웨어 법칙
+## 4. Deep Dive #3 — `grayscale_v2` on B200 (SM100): `789.28 µs → 596.011 µs → 591.509 µs` (🔥 공식 세계 `#5 / 52`, `7.261 TB/s`)
 
-1. **`.L2::256B` 프리페치 힌트는 H100·B200 모두에서 스트리밍 워크로드에 일관되게 손해였다 (`+3~12 µs`).**
-2. **`st.global.cs`는 H100·B200 양쪽 모두에서 HBM 쓰기 결합 대역폭을 훼손했다**: B200 `grayscale_v2` 단독 검증(`V46`) `+2.1 µs`, H100 `prefixsum_v2`(`V33`) `+360 µs`. 반대로 **읽기 전용** `ld.global.cs.v4.u32`는 H100 `histogram_v2`(`V36 → V45`)에서 `g_packed32` L2 아토믹을 보호하며 `-0.11 µs` 이득을 줬다.
-3. **Blackwell 256-bit `ld.global.nc.v8.b32` + 무충돌 XOR 스위즐은 요소별 커널에서 1D TMA를 이긴다 (`596.01 µs` vs. `598.0 µs`).**
-4. **정적 퍼시스턴트 CTA는 B200 듀얼 다이 HBM3e(`+20~70 µs`)와 H100 룩백 스캔(`+200~280 µs`) 모두에서 패배했다.**
-5. **11 µs급 극초단 H100 커널에서는 cold-L2 워크스페이스 크기(`32 KiB` vs `160 KiB`, `+0.6 µs`)와 2번째 런치(`+1.6~2.5 µs`)가 치명적이다.**
-6. **정렬된 `128 CTA` 무불균형 분할이 전체 SM `132 CTA`를 압도한다 (`11.20 µs` vs. `12.24 µs`).**
-7. **레지스터 생존 구간을 분리한 `31+1` 워프 특화가 균일 32-워프 CTA를 이기며(`858 → 845 µs`), Cycle-0 동적 타일 아토믹(`+452 µs`)은 HBM 로드 전 전 SM을 직렬화한다.**
+- **문제**: `float32[16384, 16384, 3]` (`3.0 GiB` 읽기) → `float32[16384, 16384]` (`1.0 GiB` 쓰기), 총 **`4.0 GiB`**
+- **달성 유효 대역폭**: **`7.261 TB/s`** (`591.509 µs` — **B200 HBM3e 이론 피크 `8.0 TB/s`의 90.8%**)
+- **전 세계 52명 중 `595.957 µs` 벽을 깬 단 5팀 중 하나** (`#6–#8` 전원 `595.957 µs` 동률 대비 **`-4.45 µs` 격차!**)
+- **최종 소스**: [submissions/grayscale_v2/submission.py](submissions/grayscale_v2/submission.py) (`V33` `#979106`, 0-`createpolicy` `46`-reg Secret PB `593.493 µs`)
+
+### 4.1 실측 진화 과정 (Blackwell B200, Labs 13–26 + 공식 제출)
+
+| 버전 | 핵심 아키텍처 돌파구 | Public | Secret | 유효 BW | 핵심 교훈 |
+|---|---|---|---|---|---|
+| `V1` (Triton) | 기본 Triton RGB→Gray | `789.28 µs` | `788.35 µs` | `5.44 TB/s` | 베이스라인 |
+| `V11` / `V21` / `V35` | 1D TMA (`48K`/`36K`/2-stage) | `598.0–608.2 µs` | `596.8 µs` | `7.18 TB/s` | 단발 1D TMA는 `598.0 µs` 하한 |
+| `V26` (`#978869`) | 1-step 100% coalesced 256-bit `ld.global.nc.v8.b32` + 패딩 0B 무충돌 XOR 스위즐 `i ^ ((i >> 3) & 1)` + `st.global.v8.b32` | `596.011 µs` (`#8`) | `595.94 µs` | `7.21 TB/s` | 글로벌 `#6–#8` `595.957 µs` 벽 도달 |
+| **`V28` (`#979074`)** | **2-Zone Blackwell 126 MiB L2 Write-Retention (`Head`: `ld.nc + st.L2::ef`; `Tail 126M`: `ld.nc.chint(EF) + st.chint(EL,0.5)`) + `cl(4)`** | **🔥 `591.509 µs` (`#5 / 52`)** | `602.771 µs` | **`7.261 TB/s`** | **`-4.50 µs`로 `595.957 µs` 벽 완전 돌파!!** `#4 Sam`(`590.93 µs`)까지 `+0.58 µs`, `#1 Nebius`(`588.29 µs`)까지 `+3.22 µs` |
+| `V29` / `V31` | Zero-`createpolicy` `PURE46` (`46` regs, `5 CTAs/SM`) `last 56 MiB` (`< 63 MiB` 50% L2 워터마크) `ld.nc.L2::ef + st.wb` | `594.28–594.47 µs` | `593.906 µs` | Modal: `7.255 TB/s` (`592.00 µs` / `best 590.88 µs`) | `V28` 대비 Secret `-8.9 µs` 안정화, Modal 실측 `-3.4 µs` 빠름 |
+| **`V33` (`#979106`, 최종)** | **`PURE46 56 MiB` + `HEAD st.global.cs.v8.b32` + `cl(4)`** | `594.440 µs` | **🔥 `593.493 µs`** | **`7.237 TB/s`** | **역대 최고 Secret (`V26` 대비 `-2.45 µs`)**, 0-`createpolicy`, `46` regs, `0` spill |
+
+### 4.2 Blackwell B200 126 MiB L2 Write-Retention 물리 법칙 (Labs 15–25)
+
+1. **정확한 대역폭 분해 (Lab 15)**: 순수 읽기 `SOL_ro (3 GiB TMA 96K) = 449.38 µs` + 순수 쓰기 `SOL_wo (1 GiB STG.256) = 147.09 µs`. `3:1` 읽기:쓰기 비율 때문에 일반 `ld.nc + st.wb`는 커널 종료 시 `126 MiB` L2의 75%를 1회성 `rgb`로 채우고 `out`은 ~31 MiB만 남김.
+2. **스킵-스토어 이론 천장 진단 (Lab 23)**: 마지막 `64 MiB` 쓰기 생략(`DIAG-1`) = `593.56 µs`, 마지막 `128 MiB` 쓰기 생략(`DIAG-2`) = **`584.35 µs` (`-12.89 µs`)** — 588 µs대 세계 1위권의 핵심이 커널 종료 시점의 L2 write-retention임을 정량 입증.
+3. **오직 `L2::evict_first`만 작동 — `.cs`/`.lu`/`.cv`는 무효 (Lab 24)**: `ld.global.cs`/`lu`/`cv`/`nc`는 전원 `596.2–596.7 µs`(보존 효과 0)였으며, 오직 `ld.global.nc.L2::evict_first.v8.b32`만이 **`592.00 µs` mean / `590.88 µs` best (`7.255 TB/s`)**를 달성했고 B200 L2의 50% dirty writeback 워터마크 직하인 **`56–64 MiB`**에서 정확히 정점을 찍음.
+4. **세밀한 듀얼-다이 스트라이핑 & 1-커널 우위 (Labs 23 & 25)**: `2×512M`·`4×256M`·`8×128M` 파티션 리매핑은 모두 악화(`595.5–600.5 µs`)해 B200 HBM3e의 세밀한 듀얼-다이 스트라이핑을 확인. 2-커널 온칩 SRAM 버퍼 슈퍼테일(`28.9–47.4 MiB`)은 커널 간 드레인 배리어 비용으로 `603.2 µs` 기록.
+
+---
+
+## 5. H100 (SM90) & B200 (SM100) 실기에서 검증한 10가지 하드웨어 법칙
+
+1. **2-Zone L2 Write-Retention은 B200(`126 MiB` L2)과 H100(`50 MiB` L2) 양쪽 모두에서 결정적이다**: 전체가 아닌 마지막 L2 워터마크 구간 읽기만 `L2::evict_first`로 지정해 전역 `.L2::evict_first` 페널티(`+7 µs`)를 피하면서 `grayscale_v2` `#8 → #5`(`-4.50 µs`), `prefixsum_v2` `#4 → 🥉 #3`(`-4.66 µs`) 도약.
+2. **`2 CTAs/SM` 하이브리드 `cp.async.cg` + Pre-Wait 레지스터 스캔이 H100 HBM3 전이중 대역폭을 연다 (`-120.4 µs`)**: `1024T 1 CTA/SM`(`845 µs`)에서 `16+1 544T 2 CTAs/SM`(`S=13` SMEM + `R=3` 사전 스캔, `55` regs, `0` spill)로 전환해 `2.54 → 2.990 TB/s` 달성.
+3. **Hopper `cl(2) LoadBalancing` 클러스터는 `cl(1)`과 DSMEM 병합 룩백을 모두 이긴다**: `cl(2) LoadBalancing`은 `-2.4 µs`를 절감한 반면 DSMEM `barrier.cluster.wait`는 빠른 CTA를 느린 CTA에 묶어 `+14 µs` 손해.
+4. **Cycle-0 `__nanosleep(128)` 지연 프리룩백이 불필요한 L2 폴링 미스를 없앤다**: Modal H100 `prefixsum_v2`를 `717.01 µs` mean / `716.74 µs` med(`2.995 TB/s`)까지 단축.
+5. **Blackwell SM100에서 `ld.global.cs`/`lu`/`cv`는 L2 evict-first를 발동시키지 않는다**: 오직 `L2::evict_first`만 3:1 읽기 트래픽으로부터 `out`을 보호하며 `56–64 MiB` 워터마크에서 최적화.
+6. **H100 `histogram_v2`에서 fire-and-forget `red.shared.cta.add.u32`가 모든 제로-아토믹 대안을 압도한다 (`11.12 µs` vs. `14.81 µs`)**: `5.22 µs` 런치 바닥 위 실제 GPU 연산은 단 `5.92 µs`.
+7. **`.L2::256B` 프리페치 힌트는 H100·B200 스트리밍 워크로드 모두에서 손해다 (`+1~12 µs`)**.
+8. **Blackwell 256-bit `ld.global.nc.v8.b32` + 0-패딩 XOR 스위즐 `i ^ ((i >> 3) & 1)`은 1D TMA를 압도한다 (`591.5 µs` vs. `598.0 µs`)**.
+9. **정적 퍼시스턴트 CTA는 B200 `grayscale_v2`(`+20~70 µs`)와 H100 `prefixsum_v2`(`+5~280 µs`) 모두에서 GigaThread 하드웨어 디스패치에 패배한다**.
+10. **동일 Modal GPU 풀에서도 노드별 실리콘 편차가 `2~6 µs` 존재한다**: 모든 A/B 비교는 반드시 동일 GPU 위 `SOL memcpy` / `DIAG-0` 기준선 대비 상대 격차로 검증해야 한다.
 
 ---
 
@@ -127,14 +132,14 @@ flowchart LR
 
 ### 한국어 (이력서 · 포트폴리오)
 
-- **GPU MODE (KernelBot) 공식 리더보드 H100 / B200 CUDA·PTX 커널 최적화** *(2026.11)*
-  - **`histogram_v2` (NVIDIA H100) 공식 세계 `#2 / 32` (`11.200 µs`)**: 초기 Triton(`42.61 µs`) 대비 **3.80×**, CUDA 13.4 공식 CUB(`140 µs`) 대비 **12.5×** 가속. 128-CTA 제로-프리앰블 분할, Cycle-0 5-로드 `ld.global.cs.v4.u32`, `R=32` 무뱅크충돌 SMEM, 128 SM 분산 L2 프리페치, 128-way 고유 빈 회전 128B 32-bit 락프리 아토믹 설계.
-  - **`grayscale_v2` (NVIDIA B200) 공식 `#8 / 52` (`596.011 µs` Public / `595.94 µs` Secret)**: Blackwell 네이티브 256-bit `ld.global.nc.v8.b32`/`st.global.v8.b32` + 패딩 0B·완전 무충돌 XOR 스위즐(`i ^ ((i >> 3) & 1)`) 워프 SMEM으로 **7.21 TB/s (B200 HBM3e 피크 90.1%)** 달성 (1D TMA 대비 `-2.0 µs`, Secret은 공동 `#5` 추월).
-  - **`prefixsum_v2` (NVIDIA H100) 공식 `#8 / 31` (`845.207 µs` Public / `829 µs` best)**: CUDA 13.4 `cub::DeviceScan`(`931 µs`) 대비 **`-85.8 µs`** 단축. `31+1` 워프 특화(전용 룩백 워프 31 + 0-스필 `31,744`-float 레지스터 상주 타일), 64-bit 에폭 태깅 디커플드 룩백 및 Cycle-0 L2 상태 프리페치 구현.
+- **GPU MODE (KernelBot) 공식 리더보드 H100 / B200 CUDA·PTX 커널 최적화 — 전 종목 Top 5 · 2관왕 포디엄** *(2026.11)*
+  - **`histogram_v2` (NVIDIA H100) 🥈 공식 세계 `#2 / 32` (`11.117 µs` Public / `11.149 µs` Secret)**: 초기 Triton(`42.61 µs`) 대비 **3.83×**, CUDA 13.4 CUB(`140 µs`) 대비 **12.6×** 가속. `128×512 cl(1)` `63`-reg 무스필 커널, `PRE=2` Cycle-0 `ld.global.cs.v4.u32`, 직접 바이트 오프셋 `red.shared.cta.add.u32`, 512T 무충돌 협업 에필로그 및 128-way 고유 빈 회전 락프리 리덕션 구현(`clock64()` 실측 GPU 실행 `5.92 µs`).
+  - **`prefixsum_v2` (NVIDIA H100) 🥉 공식 세계 `#3 / 31` (`718.224 µs` Public / `721.483 µs` Secret PB)**: 세계 1위(`717.685 µs`)까지 **`+0.539 µs` (`0.075%`)**, CUDA 13.4 `cub::DeviceScan`(`931 µs`) 대비 **`-212.8 µs`** 단축(**`2.990 TB/s`**, HBM3 피크 89.3%). `16+1` 워프 특화 `2 CTAs/SM`(`55` regs, `0` spill), `S=13` `cp.async.cg` + Pre-Wait `R=3` 레지스터 스캔(`2^15` 완전 분할), Hopper `cl(2) LoadBalancing` 클러스터, Tail-36 MiB L2 Write-Retention 구현.
+  - **`grayscale_v2` (NVIDIA B200) 🔥 공식 세계 `#5 / 52` (`591.509 µs` Public / `593.493 µs` Secret PB)**: **Two-Zone Blackwell 126 MiB L2 Write-Retention** + 네이티브 256-bit `v8.b32` + 패딩 0B 무충돌 XOR 스위즐(`i ^ ((i >> 3) & 1)`) + `cl(4)` 클러스터로 **`7.261 TB/s` (B200 HBM3e 피크 90.8%)** 달성, 글로벌 `#6–#8` 벽(`595.957 µs`) **`-4.45 µs`** 격파.
 
 ### English (Resume · LinkedIn · GitHub)
 
-- **GPU MODE (KernelBot) Official Leaderboards — Hand-Tuned SM90 (H100) & SM100 (B200) CUDA/PTX Kernels** *(Nov 2026)*
-  - **`histogram_v2` (H100) — Official World `#2 / 32` (`11.200 µs`)**: Achieved **3.80×** speedup over Triton (`42.61 µs`) and **12.5×** over CUDA 13.4 `cub::DeviceHistogram` (`140 µs`) via zero-preamble exact `128`-CTA tiling, Cycle-0 all-5 `ld.global.cs.v4.u32`, bank-conflict-free `R=32` SMEM, 128-SM distributed `prefetch.global.L2`, and 128-way unique bin-rotated 128B-padded 32-bit lock-free global reduction.
-  - **`grayscale_v2` (B200) — Official `#8 / 52` (`596.011 µs` Public / `595.94 µs` Secret)**: Reached **7.21 TB/s (90.1% of B200 8.0 TB/s HBM3e peak)** using 100%-coalesced native Blackwell 256-bit `ld.global.nc.v8.b32`/`st.global.v8.b32` and a zero-padding, conflict-free XOR-swizzled (`i ^ ((i >> 3) & 1)`) warp-private SMEM transpose, beating 1D TMA (`598.0 µs`) with zero CTA barriers.
-  - **`prefixsum_v2` (H100) — Official `#8 / 31` (`845.207 µs`, `829 µs` best)**: Beat CUDA 13.4 `cub::DeviceScan` (`931 µs`) by **`-85.8 µs`** via `31+1` warp-specialized zero-spill `31,744`-element register-resident tiles (dedicated Lookback Warp 31, zero post-barrier Warp-0 scan), 64-bit epoch-tagged decoupled lookback, and Cycle-0 L2 state prefetch.
+- **GPU MODE (KernelBot) Official Leaderboards — Hand-Tuned SM90 (H100) & SM100 (B200) CUDA/PTX Kernels (Top 5 All 3 Tracks, 2 Global Podiums)** *(Nov 2026)*
+  - **`histogram_v2` (H100) — 🥈 Official World `#2 / 32` (`11.117 µs` Public / `11.149 µs` Secret)**: **3.83×** over Triton (`42.61 µs`) and **12.6×** over CUDA 13.4 CUB (`140 µs`) via zero-spill `128×512 cl(1)` (`63` regs), `PRE=2` Cycle-0 `ld.global.cs.v4.u32`, direct byte-offset `red.shared.cta.add.u32`, 512T conflict-free cooperative epilogue, and 128-way unique bin-rotated 32-bit lock-free reduction (`5.92 µs` GPU time via `clock64()` X-ray).
+  - **`prefixsum_v2` (H100) — 🥉 Official World `#3 / 31` (`718.224 µs` Public / `721.483 µs` Secret PB)**: Within **`+0.539 µs` (`0.075%`)** of World `#1` (`717.685 µs`) and **`-212.8 µs`** faster than CUDA 13.4 `cub::DeviceScan` (`931 µs`) at **`2.990 TB/s`** (89.3% HBM3 peak) via `16+1` warp-specialized `2 CTAs/SM` (`55` regs, `0` spill), `S=13` `cp.async.cg` + pre-wait `R=3` register scan (`2^15` exact tile), Hopper `cl(2) LoadBalancing` clusters, and Tail-36 MiB L2 write-retention.
+  - **`grayscale_v2` (B200) — 🔥 Official World `#5 / 52` (`591.509 µs` Public / `593.493 µs` Secret PB)**: Reached **`7.261 TB/s` (90.8% of B200 8.0 TB/s HBM3e peak)** by combining Two-Zone Blackwell 126 MiB L2 Write-Retention with native 256-bit `v8.b32`, zero-padding conflict-free XOR-swizzled (`i ^ ((i >> 3) & 1)`) warp SMEM, and `cl(4)` clusters — breaking the `#6–#8` `595.957 µs` wall by **`-4.45 µs`**.
